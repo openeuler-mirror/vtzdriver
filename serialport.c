@@ -22,7 +22,6 @@ struct timeval start, end;
 #endif
 
 #define SEQ_NUM_AGENT_MAX 65536u
-#define PACKET_LEN_MAX 32 * 1024
 extern int g_log_ret_flag;
 extern wait_queue_head_t g_log_wait_event_wq;
 uint32_t g_seq_num_normal;
@@ -388,193 +387,20 @@ static int do_write(struct socket *sock, void *buf, uint32_t buf_size)
 {
 	int ret = 0;
 
-	if (!sock || !buf || buf_size > PACKET_LEN_MAX)
+	if (!sock || !buf)
 		return -EINVAL;
 
 	ret = vsock_send(sock, buf, buf_size);
 	return ret < 0 ? ret : 0;
 }
 
-#define BLOCK_MTU 2000
-
-static uint32_t get_cmd_size(uint32_t cmd) 
-{
-    if (cmd == VTZF_SEND_CMD) {
-        return sizeof(struct_packet_cmd_send_cmd);
-    } else if(cmd == VTZF_OPEN_SESSION) {
-        return sizeof(struct_packet_cmd_session);
-    } else {
-	tloge("error: unknow cmd %u", cmd);
-        return 0;
-    }
-}
-
-static inline uint32_t get_block_size(uint32_t num)
-{
-    return num * sizeof(struct page_block);
-}
-
-static inline uint32_t get_sub_packet_size(uint32_t cmd_size, uint32_t num)
-{
-    return cmd_size + get_block_size(num);
-}
-
-int alloc_packet_space(void **fragments, uint32_t nums, uint32_t last_num, uint32_t cmd_size)
-{
-	int i = 0;
-	uint32_t buf_size = 0;
-	for (i = 0; i < nums; i++) {
-                if (i == nums - 1)
-			buf_size = get_sub_packet_size(cmd_size, last_num);
-		else 
-			buf_size = get_sub_packet_size(cmd_size, BLOCK_MTU);
-		fragments[i] = kzalloc(buf_size, GFP_KERNEL);
-		if (!fragments[i]) {
-			goto err;
-		}
-	}
-	return 0;
-err:
-	for (i = 0; i< nums; i++) {
-		if (fragments[i])
-			kfree(fragments[i]);
-	}
-	return -ENOMEM;
-}
-
-static inline void set_split(uint32_t cmd, void* fragment, uint32_t block_num) 
-{
-    if (cmd == VTZF_SEND_CMD) {
-        ((struct_packet_cmd_send_cmd *)fragment)->fragment_block_num = block_num;
-        ((struct_packet_cmd_send_cmd *)fragment)->packet_size = block_num * sizeof(struct page_block) + sizeof(struct_packet_cmd_send_cmd);
-	tlogd("packet_size is %u", ((struct_packet_cmd_send_cmd *)fragment)->packet_size);
-    } else if(cmd == VTZF_OPEN_SESSION) {
-        ((struct_packet_cmd_session *)fragment)->fragment_block_num = block_num;
-        ((struct_packet_cmd_session *)fragment)->packet_size = block_num * sizeof(struct page_block) + sizeof(struct_packet_cmd_session);
-	tlogd("packet_size is %u", ((struct_packet_cmd_session *)fragment)->packet_size);
-    } 
-}
-
-int copy_data(void *wr_buf, void* fragment, uint32_t *offset, uint32_t cmd_size, uint32_t block_num, uint32_t cmd)
-{
-	if (memcpy_s(fragment, cmd_size, wr_buf, cmd_size))
-		return -EFAULT;
-	if (memcpy_s(fragment + cmd_size, get_block_size(block_num), wr_buf + cmd_size + *offset, get_block_size(block_num)))
-		return -EFAULT;
-	*offset += get_block_size(block_num);
-	set_split(cmd, fragment, block_num);
-	tlogd("packet_size is %u", ((struct_packet_cmd_session *)fragment)->packet_size);
-	return 0;
-}
-
-int memcpy_packet(void **fragments, uint32_t nums, void *wr_buf, uint32_t last_num, uint32_t cmd_size, uint32_t cmd)
-{
-	int i = 0;
-	int offset = 0;
-	for (i = 0; i < nums - 1; i++) {
-	    if (copy_data(wr_buf, fragments[i], &offset, cmd_size, BLOCK_MTU, cmd)) {
-                tloge("copy data error");
-	    }
-	}
-	if (copy_data(wr_buf, fragments[nums - 1], &offset, cmd_size, last_num, cmd)) {
-                tloge("copy last data error");
-	}
-	return 0;
-}
-
-static inline int get_total_page_block_num(void *wr_buf, uint32_t cmd)
-{
-	if (cmd == VTZF_SEND_CMD) {
-		return ((struct_packet_cmd_send_cmd *)wr_buf)->total_fragment_block_num;
-	} else if(cmd == VTZF_OPEN_SESSION) {
-		return  ((struct_packet_cmd_session *)wr_buf)->total_fragment_block_num;
-	} 
-	return -1;
-}
-
-static int write_split(struct socket *sock, void *wr_buf)
-{
-	int ret = 0;
-	int i = 0;
-	void **fragments;
-	int blocks_num = 0;
-	int fragms_num = 0;
-	int last_num = 0;
-	uint32_t cmd = ((struct_packet_cmd_general *)wr_buf)->cmd;
-	uint32_t cmd_size = get_cmd_size(cmd);
-	blocks_num =get_total_page_block_num(wr_buf, cmd);
-	fragms_num = blocks_num / BLOCK_MTU;
-	last_num = blocks_num % BLOCK_MTU;
-	if (last_num)
-		fragms_num++;
-	else
-		last_num = BLOCK_MTU;
-	tlogd("blocks is %d, fragms_num is %d, last_num is %d", blocks_num, fragms_num, last_num);
-	fragments = (void **)kzalloc(sizeof(void *) * fragms_num, GFP_KERNEL);
-	if (!fragments) {
-		return -ENOMEM;
-	}
-	if (alloc_packet_space(fragments, fragms_num, last_num, cmd_size)) {
-		kfree(fragments);
-		return -EFAULT;
-	}
-
-	if (memcpy_packet(fragments, fragms_num, wr_buf, last_num, cmd_size, cmd)) {
-		ret = -EFAULT;
-		goto free;
-	}
-
-	for (i = 0; i < fragms_num; i++) {
-		int buf_size = 0;
-		if (i == fragms_num -1) {
-			buf_size = get_sub_packet_size(cmd_size, last_num);
-		}
-		else
-			buf_size = get_sub_packet_size(cmd_size, BLOCK_MTU);
-		ret = do_write(sock, fragments[i], buf_size);
-		if(ret != 0) break;
-	}
-
-free:
-	for (i = 0; i < fragms_num; i++) {
-		if (fragments[i])
-			kfree(fragments[i]);
-	}
-	if (fragments)
-		kfree(fragments);
-
-	return ret < 0 ? ret : 0;
-}
-
-static inline bool require_split(void *buf)
-{
-	struct_packet_cmd_general *packet_cmd = (struct_packet_cmd_general *)buf;
-	if (packet_cmd->cmd == VTZF_SEND_CMD &&
-		packet_cmd->packet_size - sizeof(struct_packet_cmd_send_cmd) > BLOCK_MTU * sizeof(struct page_block)) {
-		return true;
-	}
-
-	if (packet_cmd->cmd == VTZF_OPEN_SESSION &&
-		packet_cmd->packet_size - sizeof(struct_packet_cmd_send_cmd) > BLOCK_MTU * sizeof(struct page_block)) {
-		return true;
-	}
-	return false;
-}
-
 static int safe_write(struct wr_data *write_data, struct socket *sock)
 {
-	int ret = 0;
 	if (!write_data || !write_data->wr_buf ||
 		write_data->size_wr_buf < 3 * sizeof(uint32_t))
 		return -EINVAL;
-	if (require_split(write_data->wr_buf)) {
-		if (write_split(sock, write_data->wr_buf))
-			return -EFAULT;
-	} else {
-		ret = do_write(sock, write_data->wr_buf, write_data->size_wr_buf);
-	}
-	return ret;
-} 
+	return do_write(sock, write_data->wr_buf, write_data->size_wr_buf);
+}
 
 int wr_thread_func(void *arg)
 {

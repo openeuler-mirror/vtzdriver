@@ -40,7 +40,6 @@ struct page_block
 {
 	uint64_t phy_addr;
 	uint32_t page_num;
-	uint32_t frag_flag;
 };
 
 void dump_page_blocks(int block_num, uint64_t block_addr);
