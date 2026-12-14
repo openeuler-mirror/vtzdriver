@@ -780,6 +780,7 @@ static int tc_ns_open_session(struct vtzf_dev_file *dev_file,
 {
 	int ret = -EINVAL;
 	int i = 0;
+	bool free_session = true;
 	uint32_t offset = 0;
 	uint32_t total_buf_size = 0;
 	void *cmd_buf = NULL;
@@ -891,10 +892,10 @@ static int tc_ns_open_session(struct vtzf_dev_file *dev_file,
 		spin_lock(&delayed_free_lock);
 		list_add_tail(&session_param->node, &delayed_free_mem_list);
 		spin_unlock(&delayed_free_lock);
+		free_session = false;
 		goto free_cmd;
 	}
 	dealloc_res_shm(buffer);
-	kfree(session_param);
 free_cmd:
 	kfree(cmd_buf);
 	for (i = 0; i < TEE_PARAM_NUM; i++) {
@@ -902,6 +903,8 @@ free_cmd:
 			kfree((void *)packet_cmd->block_addrs[i]);
 		}
 	}
+	if (free_session)
+		kfree(session_param);
 	return ret;
 err1:
 	kfree(cmd_buf);
